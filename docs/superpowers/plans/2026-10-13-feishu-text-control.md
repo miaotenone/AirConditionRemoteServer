@@ -821,13 +821,13 @@ git commit -m "docs: document text control and its one no-op case"
 
 代码全部完成即可跑通这一节 —— 它**不在**上面的任务里，因为它依赖你已经建好的飞书应用和上电的 ESP32。
 
-1. 部署到树莓派（`deploy/ac-bot.service`，注意 `User=dirj`），`TEXT_CONTROL_ENABLED=true`。
-2. **先验权限**：发「开机」。若日志里 `reply_text` 报权限错误（`code=99991663` 之类），
+1. 在测试主机按[部署指南](../../deployment.md)核对 unit 的 `User`、工作目录及 `TEXT_CONTROL_ENABLED=true`。
+2. **先验权限**：发「状态」。若日志里 `reply_text` 报权限错误（`code=99991663` 之类），
    去开放平台**重新发一次版本**再试（设计文档 §9 的推断就靠这一步证实或推翻）。
 3. 依次走设计文档 §8 的 13 条验收，**重点两条**：
    - #11 连发三次「调低两度」→ 日志里**只有一行** `ac/cmd {"temp":18}`；
    - #7 / #7b 「太热了」与「有点冷」→ 日志里**没有** `ac/cmd`，且两条回执方向不同。
-4. 若 `TEXT_CONTROL_ENABLED=false` 后行为回到「只有 /ac 出卡片」→ 回退开关有效。
+4. 将 `TEXT_CONTROL_ENABLED` 设为 `false` 后，普通短句被忽略，仍可发送召唤词取卡。早期计划使用 `/ac`，现行召唤词见[飞书使用说明](../../../README.md#在飞书里使用)。
 
 ## 自查记录
 

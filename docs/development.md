@@ -70,4 +70,4 @@ uv pip install --python .package-check/bin/python --no-deps dist/*.whl
 
 不要把仅系统 Python 测试通过描述成 frozen 干净安装验证通过；记录解释器、
 实际依赖版本、第三方 warning 和网络/平台阻塞。
-本次实际结果与未执行项见 [2026-10-27 验证记录](verification-2026-10-27.md)。
+规范化过程及未执行项见 [2026-10-27 验证记录](verification-2026-10-27.md)，主分支整合后的发行包及离线安装结果见 [2026-10-31 验证记录](verification-2026-10-31.md)。

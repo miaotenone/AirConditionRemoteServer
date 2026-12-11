@@ -31,7 +31,7 @@
 
 首次 pytest 运行进度到达 100%，但会话退出时清理共享临时目录 `pytest-current` 遇到 Windows `PermissionError`（WinError 5），该次命令退出码为 1，未记为通过。重跑通过 `--basetemp` 指定本轮独立临时目录，避开共享目录清理；未修改应用、测试或仓库 pytest 配置。
 
-本轮完整日志为本机临时目录 `C:\Users\DiRJ\AppData\Local\Temp\opencode\server-normalization-check-20261031-retry.log`，发行包及独立环境保存在同目录下的 `ac-server-normalize-rny1tvla` 子目录；这些本地验证产物不随仓库发布。
+完整日志、发行包和独立测试环境当时保存在本机的 `<VERIFICATION_DIR>`。
 
 ## 验证边界
 

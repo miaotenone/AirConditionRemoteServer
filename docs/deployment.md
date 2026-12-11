@@ -1,8 +1,34 @@
 # Linux 部署指南
 
-适用于 systemd + 本机 Mosquitto 的 Linux 主机（例如树莓派）。以下命令是**供管理员
-逐项审查的安装流程**，不是自动安装脚本；执行会改变目标主机，须由你选择维护窗口。
-本次仓库规范化不连接、安装、重启当前生产实例。既有部署不要直接照抄覆盖。
+首次安装请从 [README](../README.md#首次安装) 开始。仅需要配置 broker 时直接看[第 4 节](#4-mqtt开发与生产分开)。前台验证后可沿用当前目录常驻，或按第 1–5 节部署到专用账号。已有 unit、配置或数据库时先看[迁移步骤](#6-从旧个人目录部署迁移)。
+
+## 沿用前台验证过的目录
+
+全新单机安装可以沿用当前普通用户、原有 `.env` 与 SQLite，目录须在开机时可用。按 `Ctrl+C` 停止前台进程后，新建 `/etc/systemd/system/ac-bot.service`。以下示例使用本机 Mosquitto，请把 `<RUN_USER>` 和两处 `<CHECKOUT>` 替换为实际用户名和仓库绝对路径。
+
+```ini
+[Unit]
+Description=Feishu AC remote bridge
+After=network-online.target mosquitto.service
+Wants=network-online.target
+Requires=mosquitto.service
+PartOf=mosquitto.service
+
+[Service]
+User=<RUN_USER>
+WorkingDirectory=<CHECKOUT>
+ExecStart="<CHECKOUT>/.venv/bin/python" -m app.main
+Restart=always
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target mosquitto.service
+```
+
+使用外部 broker 时，从两处 `After=` / `WantedBy=` 列表中移除 `mosquitto.service`，并去掉 `Requires=`、`PartOf=`。先执行 `sudo systemd-analyze verify /etc/systemd/system/ac-bot.service`，再按[第 5 节](#5-启动与恢复依赖)加载、启用和检查服务。更改 `.env` 后执行 `sudo systemctl restart ac-bot`。
 
 ## 1. 目录与配置约定
 
@@ -23,13 +49,12 @@
 
 ## 2. 准备账号和依赖
 
-按发行版安装 Python 3.10+、uv、Mosquitto 与客户端工具。以下为 Debian/Ubuntu 风格，
-已存在的账号/目录先检查，不重复创建或覆盖；uv 按其官方文档安装并固定用于部署的版本。
+按发行版安装 Python 3.10+、uv、Mosquitto 与客户端工具。下例适用于 Debian/Ubuntu，已有账号或目录时先核对。仓库 CI 固定使用 uv 0.12.12。[uv 文档](https://docs.astral.sh/uv/) · [该版本的官方安装脚本](https://astral.sh/uv/0.12.12/install.sh)
 
 ```sh
 sudo apt-get install mosquitto mosquitto-clients
 sudo useradd --system --user-group --home-dir /var/lib/ac-bot --no-create-home --shell /usr/sbin/nologin ac-bot
-sudo install -d -o root -g root -m 0755 /opt/ac-bot
+sudo install -d -o "$(id -un)" -g "$(id -gn)" -m 0755 /opt/ac-bot
 sudo install -d -o root -g root -m 0700 /etc/ac-bot
 ```
 
@@ -38,10 +63,11 @@ checkout，但**必须在最终 `/opt/ac-bot` 路径创建虚拟环境**，不�
 （脚本 shebang 可能含旧绝对路径）。让部署账号准备代码，运行账号只读代码：
 
 ```sh
-# 将选定、审查后的源码放到 /opt/ac-bot；不要复制 .env、数据库或旧 .venv。
+# 从已审查的 checkout 根目录，将已提交源码解包到新的空目录。
+git archive HEAD | tar -x -C /opt/ac-bot
 cd /opt/ac-bot
 # 以有权写入 /opt/ac-bot 的部署身份运行，非 ac-bot 服务账号：
-uv sync --frozen --no-dev
+uv sync --frozen --no-dev --python /usr/bin/python3
 sudo chown -R root:root /opt/ac-bot
 # 确认运行账号能遍历父目录、读取代码并执行解释器：
 sudo -u ac-bot /opt/ac-bot/.venv/bin/python -m app.main --print-card
@@ -75,18 +101,16 @@ SQLite 需能写**目录**，以创建 journal/WAL，不能只允许写数据库
 
 [`deploy/mosquitto-ac.conf`](../deploy/mosquitto-ac.conf) 是 loopback 匿名开发配置，
 仅用 `mosquitto -c deploy/mosquitto-ac.conf -v` 在隔离开发机前台运行。
-不要直接复制它覆盖生产 LAN listener。旧全接口匿名配置保存在
-[历史归档](history/README.md)，不推荐继续使用。
+旧部署曾使用全接口匿名监听，相关结论见[历史索引](history/README.md)。
 
 生产使用 [`mosquitto-ac.production.conf.example`](../deploy/mosquitto-ac.production.conf.example)
 与 [`mosquitto-ac.acl.example`](../deploy/mosquitto-ac.acl.example)，面向 Mosquitto 2.x
 的静态账号/ACL 配置。新版本迁移请按安装版本的 man page 单独审查。
-在隔离测试主机验证后，由管理员在维护窗口安装：
+新装本机 broker 时，先安装 Mosquitto 和客户端工具（Debian/Ubuntu 用 `sudo apt-get install mosquitto mosquitto-clients`），再从仓库根目录执行下列配置。
 
-1. 把示例 `192.0.2.10` 换成主机真实私网 IP。该示例地址不可直接用于部署。
+1. 把模板中的文档示例地址 `192.0.2.10` 换成主机局域网 IPv4（可在主机用 `hostname -I` 核对）。建议为主机配置 DHCP 保留地址。
    只绑定 LAN IP 时，本地 bot 的 `MQTT_HOST` **也要使用该 LAN IP**，不是 127.0.0.1。
-2. 创建两个不同账户：服务 `ac-bot`、设备 `ac-device`；在设备配置页同步凭据。
-   这只配置已有认证能力，不改变固件协议。先核对设备确实保存了正确凭据。
+2. ACL 模板使用两个示例账号 `ac-bot`、`ac-device`。给它们分别设置密码；改用自选名称时，密码文件、ACL 和对应客户端须同步。设备配网页使用设备账号，服务环境文件使用服务账号。
 3. 审查所有 broker listener 与 drop-in，避免旧匿名 listener 继续开放、1883 端口冲突
    或相互覆盖认证配置。不要重复发行版主配置的 persistence / persistence_location。
 4. ACL 只授予服务写 cmd/hb、读 state/status/env/event；设备权限相反。
@@ -99,7 +123,13 @@ sudo mosquitto_passwd /etc/mosquitto/ac.passwd ac-device
 sudo chown root:mosquitto /etc/mosquitto/ac.passwd
 sudo chmod 0640 /etc/mosquitto/ac.passwd
 sudo install -o root -g mosquitto -m 0640 deploy/mosquitto-ac.acl.example /etc/mosquitto/ac.acl
-# 先复制到待审查副本，替换 listener 地址，再安装为 /etc/mosquitto/conf.d/ac.conf。
+# 先将 <BROKER_LAN_IP> 替换为主机的局域网 IPv4。以下只用于新的配置文件。
+LAN_IP='<BROKER_LAN_IP>'
+sed "s/192\\.0\\.2\\.10/$LAN_IP/" deploy/mosquitto-ac.production.conf.example \
+  | sudo tee /etc/mosquitto/conf.d/ac.conf >/dev/null
+sudo systemctl enable mosquitto
+sudo systemctl restart mosquitto
+systemctl status mosquitto --no-pager
 ```
 
 broker 进程必须能读取密码和 ACL 文件；防火墙只允许受信设备/服务网络访问 1883，
@@ -129,7 +159,7 @@ unit 保留四项联动，**不要简化成 Wants=mosquitto.service**：
 维护窗口验证 stop/start/restart 三种路径并确认心跳恢复。**这会影响真实空调，
 不属于离线 CI**；先使用测试设备/隔离网络，不要在未知状态下故意断心跳。
 旧已 enable 的 unit 变更 Install 关系后，需审查并重新 `systemctl reenable ac-bot`，
-仅 daemon-reload 不会补新依赖链接。新模板不声称已安装到任何主机。
+仅 daemon-reload 不会补新依赖链接。外部 broker 的部署只查 `ac-bot.service` 状态，不使用本机 broker 联动。
 
 服务自动重连、保护与恢复的现有边界见 [接口规格 §4.4](interface-spec.md#44-时间与恢复边界)。
 systemd active 不是端到端健康保证，要同时核对 broker、服务日志和设备反馈。
@@ -153,7 +183,7 @@ systemd active 不是端到端健康保证，要同时核对 broker、服务日�
 6. 失败则停止新服务，保留日志和一致备份，恢复旧 unit/配置/所有权，再启动旧服务。
    不要把旧库覆盖正在写的新库；也不要删除唯一备份。
 
-迁移完整记录可放在本地运维文档，但提交前脱敏。旧部署原文仅在 history 作为证据保留。
+旧部署的差异及故障处置见[历史索引](history/README.md)。
 
 ## 参考
 

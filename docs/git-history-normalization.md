@@ -24,8 +24,8 @@
 
 ## 本机恢复资料
 
-- Bundle：`C:\Users\DiRJ\AppData\Local\Temp\opencode\AirConditionRemoteServer-before-normalization-20261031.bundle`
-- 映射：`C:\Users\DiRJ\AppData\Local\Temp\opencode\AirConditionRemoteServer-commit-map-20261031.json`
+- Bundle：`<BACKUP_DIR>/AirConditionRemoteServer-before-normalization-20261031.bundle`
+- 映射：`<BACKUP_DIR>/AirConditionRemoteServer-commit-map-20261031.json`
 
 备份覆盖迁移前全部 Git 引用并通过 `git bundle verify` 验证；映射保留全部 59 对新旧哈希。这些是本机临时目录中的恢复资料，不随仓库发布。可从 bundle 克隆到另一目录检查原历史，避免覆盖当前工作树。
 

@@ -1,296 +1,55 @@
-# 飞书自建应用 —— 建应用清单
+# 配置飞书自建应用
 
-本页说明应用设置；安装与运行见 [README](../README.md)，Linux 服务部署见
-[部署指南](deployment.md)。历史实测记录保留在 [归档索引](history/README.md)，
-不代表当前生产状态；飞书控制台界面、scope 名称和发布规则以实际应用为准。
+本服务从主机主动连接飞书。只需出站网络，无需公网 IP、回调 URL 或内网穿透。初次安装结合 [服务启动步骤](../README.md#首次安装) 操作。
 
-目标：拿到三样东西，并让**长连接**（不需要公网、不需要内网穿透）能收到消息和卡片点击。
+## 建应用并订阅事件
 
-| 要拿到的东西 | 填到哪 |
-|---|---|
-| `App ID`（`cli_...`）| `.env` 的 `FEISHU_APP_ID` |
-| `App Secret` | `.env` 的 `FEISHU_APP_SECRET` |
-| 你自己的 `open_id`（`ou_...`）| `.env` 的 `OWNER_OPEN_ID` |
+1. 在飞书开放平台创建企业自建应用，添加并启用「机器人」能力。从「凭证与基础信息」取得同一应用的 App ID 和 App Secret，分别填入 `FEISHU_APP_ID`、`FEISHU_APP_SECRET`。[飞书开放平台](https://open.feishu.cn/app)
+2. 在「权限管理」配置消息权限 `im:message`、`im:message:send_as_bot` 和 `im:message.p2p_msg:readonly`，供机器人接收单聊消息、发送和回复消息。
+3. 在「事件与回调」选「使用长连接接收」。**事件**添加「接收消息」`im.message.receive_v1`；**回调**添加新版「卡片回传交互」`card.action.trigger`。缺少前者收不到文字，缺少后者能发卡但按钮无响应。
+4. 创建版本并发布，将可用范围限制到本人，按租户要求完成审批。变更订阅、权限或菜单后，保存并发布新版本。如果控制台提示应用尚未建立长连接，先填好凭据、启动服务，再回控制台保存并发布。
 
-> 控制台文案会随版本调整，下面写的是**路径与要勾的东西**；如果某一步的名字对不上，
-> 找近义词即可。最后面的「§8 我们已验证的代码侧事实」是不受控制台文案影响的部分。
+## 绑定唯一 owner
 
----
+`open_id` 属于特定应用。在另一个机器人或示例里取得的 ID 无法用于本应用。
 
-## 1. 建应用
+1. 保留配置项 `OWNER_OPEN_ID=`。该项必填，整行删除会导致启动时缺字段。限制应用可用范围，启动一个服务实例。
+2. 本人私聊机器人发一句话。本机日志中找 `ignoring event from non-owner '<OWNER_OPEN_ID>'`。这是日志格式示意；使用本人刚发送的那条消息对应的真实值。尚未绑定时，正常的私聊消息只记录、不回复。
+3. 写回 `OWNER_OPEN_ID=<OWNER_OPEN_ID>` 并重启服务。私聊发 `设置卡片` 应收到遥控卡，再发 `状态` 应得到文字回执。
 
-1. 打开 <https://open.feishu.cn/app>（企业自建应用入口）。
-2. **创建企业自建应用** → 填名称（例如 `空调遥控器`）、图标、描述。
-3. 进入应用 → **凭证与基础信息**，复制：
-   - **App ID** → `FEISHU_APP_ID`
-   - **App Secret** → `FEISHU_APP_SECRET`
+也可使用本应用的租户令牌，通过通讯录 `POST /open-apis/contact/v3/users/batch_get_id?user_id_type=open_id` 按邮箱查询，需配置相应通讯录权限与可见范围。日志识别方式无需这组权限。
 
-> 个人版飞书也能建自建应用；如果组织策略禁止，需要管理员开权限。
+## 检查消息与卡片
 
-## 2. 开「机器人」能力
+| 现象 | 检查 |
+| --- | --- |
+| 连接失败或提示 `invalid app_id` | 核对同一应用的凭据、配置文件路径、UTF-8 无 BOM 编码及有效进程环境。确认 SDK 报告 WebSocket 已连接。 |
+| 连接成功但收不到文字 | 核对消息事件、发布版本、可用范围、机器人能力及 owner。确认只有预期服务实例连接此应用。 |
+| 能收文字但发不出卡片或文字回执 | 核对发送权限与版本，查看本地 `send_card failed` 或 `reply_text failed` 的错误码。原消息已撤回会导致回复失败，控制请求可能已提交。 |
+| 收到卡片但按钮无响应 | 依次核对新版卡片回调、是否收到 `card action from`、operator 与 owner 是否匹配。出现 `matched no known shape` 时可记 SDK 版本和缺少的字段名，公开反馈前去掉完整载荷与标识。 |
+| 只能使用卡片，普通短句都被忽略 | 检查 `TEXT_CONTROL_ENABLED`，默认 `true`。设为 `false` 时仍可用 `设置卡片`。 |
 
-**添加应用能力** → **机器人** → 启用。
+服务在 `EventDispatcherHandler.builder` 上注册 `register_p2_im_message_receive_v1` 和 `register_p2_card_action_trigger`。卡片采用 JSON 2.0，按钮携带 `action.value`，下拉返回 `action.option`，表单提交带 `action.form_value`。新版事件从 `event.operator.open_id`、`event.context.open_chat_id` 和 `event.context.open_message_id` 识别操作者和卡片，适配器也兼容平铺字段。点击回调返回 `P2CardActionTriggerResponse({})`，服务在后台更新卡片。[飞书适配代码](../app/feishu_client.py) · [联调步骤](feishu-bringup.md)
 
-不开这一步，机器人无法给你发消息，卡片也就发不出来。
+排查 OpenAPI 错误时，发卡对应 `POST /im/v1/messages`（`interactive`），更新卡片对应 `PATCH /im/v1/messages/:message_id`，文字回执对应 `POST /im/v1/messages/:message_id/reply`（`text`，`content` 为 JSON 字符串）。
 
-## 3. 开权限（Scopes）
+## 可选的机器人自定义菜单（原 §13）
 
-**权限管理** → 添加权限。至少需要：
+在「机器人 → 机器人自定义菜单」启用悬浮菜单，进入编辑态后建分组，再添加子菜单。子项响应动作选**发送文字消息**，显示名即发给机器人的文字。菜单和手动输入走同一条处理路径。
 
-| 权限 | 用途 |
-|---|---|
-| 获取与发送单聊、群组消息（`im:message`）| 接收你发的 `设置卡片`，给会话发卡片 |
-| 以应用的身份发消息（`im:message:send_as_bot`）| 发卡片 / 更新卡片 |
-| 读取用户发给机器人的单聊消息（`im:message.p2p_msg:readonly`）| 拿 `chat_id` |
+| 分组 | 子菜单显示名（各自为一项） |
+| --- | --- |
+| 卡片 | `设置卡片`、`状态` |
+| 模式 | `自动`、`制冷`、`除湿`、`送风`、`制热` |
+| 风速 | `自动风`、`低风`、`中风`、`最大风` |
+| 开关 | `开机`、`关机` |
+| 其他 | `帮助`、`预设`、`夜间`、`天气`、`历史` |
 
-> 卡片按钮点击**不走**权限，走第 5 步的「回调」。
->
-> 文本回执（`im.v1.message.reply`）用的就是上面这个 `im:message:send_as_bot`，**不需要额外权限**；
-> 但和发卡片一样，权限改动后必须**重新发布版本**才生效（见第 11 节第 4 条）。
+若只看到名称，先点编辑图标并选中具体子项。首次添加子项时，控制台的「新建并转移」可能把原名称移到子项，记得补回分组名称。新建子项的默认动作可能是跳转链接，逐项改为发送文字。保存并发布后，用飞书 7.22 或更新版本先点 `状态` 确认菜单路由。
 
-## 4. 事件订阅方式切成「长连接」
+管理员也可用 `python scripts/feishu_menu.py` 对照已发布版本的菜单。默认模式联网读取并显示差异，`--show` 输出远端菜单，`--apply` 写入。控制台配置无需给机器人额外的菜单管理权限。[菜单脚本](../scripts/feishu_menu.py)
 
-**开发配置 → 事件与回调 → 订阅方式** → 选 **「使用长连接接收事件（推荐）」**。
-
-这一步是整套方案不暴露公网的关键；选错（比如选了「将事件发送至开发者服务器」）
-就得自己准备 HTTPS 回调地址和验签。
-
-## 5. 订阅「接收消息」事件
-
-同一个页面 → **添加事件** → 搜 `接收消息` / `im.message.receive_v1` → 添加。
-
-## 6. 订阅「卡片回传交互」回调
-
-**事件与回调 → 回调订阅**（或同一页的「回调」标签）→ 添加
-**卡片回传交互**（`card.action.trigger`）。
-
-> 旧版是 `card.action.trigger_v1`。我们代码用的是**新版**
-> （`EventDispatcherHandler.register_p2_card_action_trigger`），所以这里也要选新版。
-> 如果只找得到 v1，代码要相应换注册方法 —— 看到时告诉我，一行的事。
-
-## 7. 发布与可用范围
-
-- **版本管理与发布** → 创建版本 → 发布（企业自建应用通常需要管理员审批）。
-- **可用范围**设为**只有你自己**即可（v1 就是私聊单用户）。
-
-## 8. 拿 `OWNER_OPEN_ID`
-
-**方法 A（推荐，零配置、零额外权限）：让服务自己告诉你**
-
-1. 把 `.env` 里的 `OWNER_OPEN_ID` 写成**空值** —— 是 `OWNER_OPEN_ID=`（键留着），
-   **不要删掉整行**：字段是必填的，删了会 `ValidationError ... owner_open_id Field required`。
-2. 启动服务：`python -m app.main`。
-3. 在飞书里给机器人发一句话（或者点一下卡片上的按钮）。
-4. 日志里会出现一行（`LOG_LEVEL=INFO` 就能看到）：
-   ```
-   2026-10-13 21:04:33 WARNING app.main: ignoring event from non-owner 'ou_3f8a1b2c3d4e5f6a7b8c9d0e1f2a3b4c'
-   ```
-   引号里那串 `ou_` 开头的就是你的 `open_id`。
-5. 填回 `.env`：`OWNER_OPEN_ID=ou_3f8a1b2c...`，重启服务。
-
-> 非 owner 的**消息不会得到任何回复**（避免探测，见 `interface-spec.md` §10），所以只能看日志，
-> 别等机器人回你。第 1 步的空值状态是安全的：`_is_owner` 是纯字符串比较，空值谁也匹配不上。
-
-**方法 B（不想起服务）：** 用 `tenant_access_token` 调
-`POST /open-apis/contact/v3/users/batch_get_id`，body `{"emails":["你的邮箱"]}`，
-需要权限 **获取用户 ID**（`contact:user.id:readonly`）。返回里的 `open_id` 就是它。
-
-> ⚠️ **`open_id` 是「按应用」的**：同一个飞书账号，在 A 应用和 B 应用里拿到的 `open_id` 是
-> **两个不同的值**。别从别的应用或别的配置里抄一个过来 —— 必须用**这个应用**给出的值。
->
-> ⚠️ **Windows 记事本陷阱**：`.env` 若存成「UTF-8 **带 BOM**」，python-dotenv 会把第一行的键读成
-> `\ufeffFEISHU_APP_ID`，于是 `FEISHU_APP_ID` 变成缺失，启动直接报 `feishu_app_id Field required`。
-> 用 VSCode，或存成「UTF-8（无 BOM）」。
-
-## 9. 填 `.env` 并启动
-
-```bash
-cp .env.example .env
-$EDITOR .env          # 填 FEISHU_APP_ID / FEISHU_APP_SECRET / OWNER_OPEN_ID
-uv sync --frozen
-
-# 本地先干跑一次，只验证卡片 JSON 能生成（不需要任何凭据）
-uv run --frozen python -m app.main --print-card
-
-# 正式启动
-uv run --frozen python -m app.main
-```
-
-部署成服务见 [部署指南](deployment.md)，使用独立生产配置而不是直接复制本地 `.env`。
-
-## 10. 验收清单（端到端）
-
-| # | 操作 | 预期 |
-|---|---|---|
-| 1 | 启动服务 | 日志出现 `feishu long connection started` 和 `mqtt connected` |
-| 2 | 给机器人发 `设置卡片` | 收到**遥控器卡片**，顶部显示当前状态 |
-| 3 | 卡片上点「开机」 | 卡片立刻出现 ⏳ → 约 1 秒内变实状态、空调开机 |
-| 4 | 连点 3 次「＋」 | 只发**一条** `ac/cmd`（日志里只有一行），温度 +3 |
-| 5 | 用实体遥控器改变空调 | 网关不知道实体遥控器动作，卡片可能与实机不一致；不得把周期 state 上报当物理检测 |
-| 6 | 把 ESP32 断电 | 约 25 秒后卡片变「🔴 离线」 |
-| 7 | ESP32 上电 | 卡片自动回到「🟢 在线」 |
-
-> 第 5 条是**影子状态陷阱**：固件不知道你用实体遥控器做了什么，下一次上报
-> 仍是网关缓存，不会自动探测或对齐实机。见 [接口规格 §4.4](interface-spec.md#44-时间与恢复边界)。
-
-文本控制的验收（完整 13 条见设计文档 §8，这里是最关键的几条）：
-
-| # | 操作 | 预期 |
-|---|---|---|
-| 8 | 发「开机制冷24度」 | 回 `✅ 已开机 · 制冷 · 24℃ · 自动风`；日志里**只有一行** `ac/cmd`（含 3 个字段）|
-| 9 | 发「太热了」 | 回一条建议；**没有** `ac/cmd`，空调不动 |
-| 10 | 发「调低两度」三遍 | 回三条回执，温度降 6℃（去重只管重投，不管重复发）|
-| 11 | 发「状态」 | 回 `现在 …`；卡片**不闪**（内容没变就不 patch）|
-| 12 | 发「不要制冷」 | 回 `好，模式没动`；空调不动 |
-| 13 | 发「你好」 | 回 `没听懂这句。` + 语法清单 |
-
----
-
-## 11. 常见坑
-
-1. **卡片发出来了，但点按钮没反应** → 三种原因，靠日志区分：
-   - 长连接里**一个回调包都收不到** → 第 6 步的回调没订阅，或订阅成了 `v1` 版本；
-   - 收到了但字段读不出来，日志是 `card action from : value=None option=None`，且后面跟着
-     `WARNING card action payload matched no known shape: {…}` → **那行 `{…}` 就是原始报文**，
-     请先去除 token、个人标识再报告（旧版回调形状问题的历史证据，
-     见 §12 与 [飞书联调原文](history/feishu-bringup-2026-10-27.original.txt)）；
-   - 收到了、字段也对，但被丢弃，日志是 `ignoring event from non-owner 'ou_…'`
-     → `OWNER_OPEN_ID` 没填对。
-2. **完全收不到消息** → 第 4 步没切成「长连接」，或机器人能力没开，或应用没发布/不在可用范围。
-3. **`app not found` / `invalid app_id`** → App ID/Secret 抄错，或复制时带了空格；`.env` 里不要加引号。
-4. **能收消息但发不出卡片** → 缺 `im:message:send_as_bot` 权限，或权限加了但**没重新发布版本**（权限变更要重新发版才生效）。
-5. **卡片能显示但更新不了** → 卡片 JSON 里 `config.update_multi` 必须为 `true`（我们的 `cards.py` 已经设了）。
-6. **长连接反复断** → 同一 App 用同一个长连接客户端 id 多处登录会互相踢；确认只有这一个进程。
-7. **文本回执发不出去** → 日志里看 `reply_text failed: code=… msg=…`。和发卡片同权限同发版要求；
-   另外回复的是**原消息**，若那条消息已被撤回/删除，`reply` 会失败但**不影响** `ac/cmd` 已经生效。
-
----
-
-## 12. 我们已经在代码侧验证过的事实
-
-这些不依赖控制台文案，已经对着**本机安装的 `lark-oapi 1.7.2`** 实测过：
-
-- 长连接入口：`lark.ws.Client(app_id, app_secret, log_level=..., event_handler=..., auto_reconnect=True)`
-- 注册回调要在 **builder** 上，不在 handler 上：
-  ```python
-  EventDispatcherHandler.builder("", "") \
-      .register_p2_card_action_trigger(fn) \
-      .register_p2_im_message_receive_v1(fn) \
-      .build()
-  ```
-- 卡片点击回调返回 `P2CardActionTriggerResponse({})`
-  （来自 `lark_oapi.event.callback.model.p2_card_action_trigger`；SDK 自己的
-  `channel.py` 就是这么写的 —— **不是** `lark.P2CardActionTriggerResponse`）。
-- 回调数据**嵌在 `event` 下**（`P2CardActionTrigger` 只把 `event` 映射成
-  `P2CardActionTriggerData`）：`data.event.operator.open_id`、
-  `data.event.action.value`、`data.event.action.option`、
-  `data.event.context.open_chat_id`、`data.event.context.open_message_id`。
-  **读顶层不报错，只会静默得到全 `None`** —— 2026-10-14 就是这样丢了 4 次真实点击，
-  详见 [飞书联调原文](history/feishu-bringup-2026-10-27.original.txt)。
-- 发卡片：`POST /im/v1/messages`（`msg_type=interactive`）；
-  更新卡片：`PATCH /im/v1/messages/:message_id`
-- 回文本：`POST /im/v1/messages/:message_id/reply`（`ReplyMessageRequest`，`msg_type=text`，
-  `content` 是 `{"text":"…"}` 的 JSON 字符串）—— 回在**原消息线程**里，不刷屏
-- 卡片 JSON 用 **2.0**（`"schema": "2.0"`）；按钮回调写成
-  `"behaviors": [{"type": "callback", "value": {"a": "...", "v": ...}}]`
-
----
-
-## 13. 底部常驻菜单（机器人自定义菜单）
-
-让控制项常驻在输入区（Telegram 风格）。**服务端零改动**：菜单项的响应动作选
-**「发送文字消息」**，点菜单＝发一条文本，走的正是 §10 验收过的文本路径 ——
-同样的解析、同样的去抖、同样的回执、同样的补卡。
-
-**历史菜单配置示例（应用版本 1.0.4，2026-10-15 记录，并非本服务版本）**：展示形式 = **悬浮菜单**，
-5 个分组容器、共 **18** 个子项 —— `卡片 2 / 模式 5 / 风速 4 / 开关 2 / 其他 5`。
-
-「其他」组下的 `预设` / `夜间` / `天气` / `历史` 都是**固定入口**（进去之后能配的东西
-全在卡片上改），菜单本身不需要为动态内容改版。加完这 4 项就是 1.0.4；
-改完用 `python scripts/feishu_menu.py` 核对（应输出 `(already up to date)`）。
-
-配置全在控制台（`im/v1/chats/:chat_id/menu_tree` 是**群菜单**，与机器人菜单无关）：
-**机器人能力 → 机器人自定义菜单** → **菜单状态**开启 → 展示形式选**悬浮菜单**（悬浮在输入框
-上方、不影响输入；另一种「可切换菜单」在菜单与输入框之间切换）。
-
-> **补充：机器人菜单有 OpenAPI（2026-10-15 实测），但仍建议用控制台**
-> - **读**：`GET /open-apis/application/v6/applications/:app_id/app_versions`，
->   取当前线上版本的 `ability.bot.bot_menus`（**扁平**数组，带 `menu_id` /
->   `parent_menu_id` / `sort`）。`/ability` 自己没有 GET，菜单只能从版本里读。
-> - **写**：`PATCH /open-apis/application/v7/applications/:app_id/ability`，body 是
->   `bot.enable`（**必填**）+ `bot.bot_menu_enable` + `bot.bot_menu_display_strategy`
->   + `bot.bot_menus[]`。**读写形状不一样**：写是**嵌套**的 —— `bot_menus` 只放
->   **顶层分组**（最多 10 个），子项放进分组的 `children`，且没有 `menu_id` /
->   `parent_menu_id` / `sort`（顺序＝数组顺序）。把读出来的扁平数组原样回写会被判
->   `field validation failed: the max len is 10`（它把 23 个节点全当成顶层菜单）。
->   `menu_content_type`：`3` = 分组容器、`4` = 发送文字消息。
-> - **权限**：读只要 `application:application:self_manage`；**写还必须
->   `application:application:patch`**（本应用没开，实测 `99991672`）。
-> - 结论：**一次性改菜单走控制台更快**（不用再加权限、不用重新发版）。
->   要脚本化就用 `scripts/feishu_menu.py`：默认只出 diff，`--apply` 才写，
->   `--show` 导出当前菜单 —— 控制台改完拿它**核对**最省事。
-
-### 菜单表（显示名 = 发送的文字，逐字照抄，不要加空格）
-
-| 主菜单（纯容器）| 子菜单（显示名 = 发送文字）| 解析结果 |
-|---|---|---|
-| 卡片 | `设置卡片` | 召唤词：新卡发到最底 + 撤回旧卡，无文字回执 |
-| 卡片 | `状态` | `query` → 回一行状态，**不重发卡片** |
-| 模式 | `自动` `制冷` `除湿` `送风` `制热` | `mode` 0/1/2/3/4 |
-| 风速 | `自动风` `低风` `中风` `最大风` | `fan` 0/1/2/3 |
-| 开关 | `开机` `关机` | `power` 1/0 |
-| 其他 | `帮助` | `help` → 指令速查 |
-| 其他 | `预设` | 出/更新预设卡（动态列表画在卡片里，菜单只做固定入口）|
-| 其他 | `夜间` | 出/更新夜间设置卡（开关、时间段、目标温度都在卡上改）|
-| 其他 | `天气` | 拿当日天气建议，并补一张两键建议卡 |
-| 其他 | `历史` | 室温历史（等同 `一天`；另有 `当前`/`今夜`/`一周`/`全部`）|
-
-> - **菜单是「显示名 = 发送文字」**，所以「历史」这种入口名也必须是解析器认识
->   的词 —— 上面这几条都能被 `intent.py` 整句精确匹配到。同理，菜单里加一项叫
->   「预设列表」是不行的（解析器不认），只能叫 `预设`。
-> - **温度故意不放在菜单里**：调温走卡片（`卡片 → 设置卡片`，再用 `−`/`＋` 或 16–30℃ 下拉），
->   或直接手打 `降2度` / `调到26度`。菜单 = 分组式盲操作条，状态看卡片。
-
-### 控制台操作步骤（v1.0.4 就是这么加的：约 3 分钟 + 发版）
-
-在**已有的**「其他」分组下追加 4 个子菜单项（不要动其余 4 组）：
-
-1. 开放平台 → 你的应用 → **应用能力 → 机器人**，滚到 **机器人自定义菜单**。
-   这个区块**默认是只读的**：要点区块标题右边的**铅笔**（`app-block-title__edit-button`）
-   进编辑态 —— 只读态下面板里的名称、响应动作都是纯文本，连「新建子菜单」都不存在。
-2. 编辑态里**点开「其他」分组**（点主菜单项），浮层最后一行就是 **`+ 新建子菜单`**；
-   点一次新增一个「未命名」子项并自动选中它。**显示名**逐字照抄、不加空格，共 4 条：
-   **`预设`**、**`夜间`**、**`天气`**、**`历史`**。
-3. 每一条的**响应动作都要改成「发送文字消息」** —— 新建项默认是「跳转至指定链接」，
-   不改的话点下去会去开网页。
-4. 区块内先点 **保存**，再做 **创建版本**（版本号自动填 1.0.4）→ **确认发布**，
-   约 5 分钟生效（此次免审核）。顶部出现「**版本发布后，当前修改方可生效 / 创建版本**」
-   就说明还差发版这一步。
-5. 验收：点「预设」应回预设卡；点「夜间」出夜间设置卡（**只出卡、不开关**）；
-   点「天气」出两键建议卡；点「历史」回一天室温历史。
-
-> 完成后「其他」应为 5 项，全菜单共 **18** 个子项。
-
-### 控制台上的坑（都是实测出来的）
-
-- **编辑器默认是只读的**：区块要先点标题右边的**铅笔**（`app-block-title__edit-button`）
-  进编辑态；只读态下右侧面板的名称 / 响应动作都是**纯文本**，子菜单浮层里也**没有**
-  「新建子菜单」。编辑态的特征：区块底部出现 **`保存` / `取消`**，子菜单浮层末尾多出
-  **`+ 新建子菜单`**（带 `+` 图标）。
-- **右侧面板跟着「选中项」走**：点主菜单项＝选中这个分组（面板显示「主菜单配置」，容器
-  只有「名称」）；要点浮层里的**子项**才会切成「子菜单配置」（名称 + 响应动作 + 删除）。
-- **子项浮层会随选中态微移**：脚本批量点选时**每次都要重算坐标**，复用旧坐标会点到隔壁
-  那一项（表现：面板里显示的是下一项的名字）。
-- **主菜单项带子菜单时，它本身就是纯容器、没有响应动作**（右侧面板只剩「名称」）。
-  控制台里点 **`+ 新建子菜单`** 会弹「**新建并转移**」：把主菜单项当前的**全部配置
-  （名称 + 响应动作）搬进新的子菜单项**，主项只剩一个空名称。所以顺序是：
-  **先给主项起名 → 新建子菜单 → 再把主项名称补回来**。
-- **新建的子菜单项默认动作是「跳转至指定链接」**，每加一项都必须手动改成「发送文字消息」，
-  否则点了会去开网页（URL 还会红字报「请填写至少一端的跳转链接」）。
-- 菜单项**没有独立的「消息内容」字段**：**显示名就是发出去的文字**。
-- **`风速高` 不能用**（解析成 `unclear`）；高风位只能写 `最大风` / `风速最大`。
-- **「发送文字消息」需客户端 ≥ 7.22**，低版本该菜单项**直接不显示** ——
-  表现为「配置了却看不到」，不是服务故障（服务侧看日志：点一次有没有
-  `text message from …`）。
-- 改完菜单要 **保存 → 创建版本 → 确认发布**，约 5 分钟生效（本次发布免审核）。
-- 不需要新权限、不需要改服务、不需要重启。
+| 菜单 API（路径相对于 `/open-apis`） | 数据形状与权限 |
+| --- | --- |
+| `GET /application/v6/applications/:app_id/app_versions` | 读已发布版本的 `ability.bot.bot_menus`。节点平铺，由 `menu_id`、`parent_menu_id`、`sort` 表达分组和顺序。核对 `application:application:self_manage`。 |
+| `PATCH /application/v7/applications/:app_id/ability` | `bot` 中含 `enable`、`bot_menu_enable`、`bot_menu_display_strategy`、`bot_menus`。数组最多 10 个顶级项，子项按显示顺序放在 `children`。`menu_content_type` 取 `3` 表示分组、`4` 表示发送文字。写入缺权时核对 `application:application:patch`。 |

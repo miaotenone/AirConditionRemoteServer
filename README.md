@@ -1,233 +1,69 @@
 # AirConditionRemoteServer
 
-通过飞书私聊与交互卡片控制 ESP32 空调网关的 Python 服务。飞书使用长连接，
-无需公开回调端口；本服务通过 Mosquitto 与设备通信。固件是独立项目
-`AirConditionRemoteCTL`，两端以 [MQTT 契约](docs/interface-spec.md#4-mqtt-契约与固件仓库的唯一接口) 为边界。
+在飞书里给机器人发 `设置卡片`，就能用手机操作 ESP32 空调网关。Python 服务通过飞书长连接接收私聊和卡片点击，经局域网 MQTT 把指令交给网关，网关再发红外。本服务面向一个 owner 和一台网关。硬件、刷机和网关面板操作见 [AirConditionRemoteCTL](https://github.com/miaotenone/AirConditionRemoteCTL)。
 
-支持中文短句控制、常用预设及单次预约、天气建议、DHT11 历史图表与夜间闭环。
-仅供单个 owner 私聊使用，不是多人权限系统。天气建议需要用户确认才执行。
+## 在飞书里使用
 
-## 快速部署：WalnutPi / 树莓派（Debian 12）
-
-按 **安装依赖 → 设置飞书 → 连接设备 → 填配置 → 启动验收** 的顺序操作。
-需要一台能联网、有 sudo 权限的 Linux 主机，以及已刷好 `AirConditionRemoteCTL`
-固件的 ESP32；两者接入同一可信局域网，ESP32 使用 2.4GHz WiFi。
-
-> 以下是**全新安装**流程，以普通用户（如 `pi`）执行，只在标有 `sudo` 的地方提权。
-> 已有 `.env`、数据库、Mosquitto 配置或 `ac-bot` 服务时，不要覆盖或再启动第二个实例；
-> 请使用现有配置，迁移见 [部署指南](docs/deployment.md#6-从旧个人目录部署迁移)。
-
-### 1. 安装依赖，获取项目
-
-```sh
-sudo apt-get update
-sudo apt-get install -y git curl ca-certificates python3 python3-venv mosquitto mosquitto-clients nano
-
-# 已有 uv 可跳过安装；这里固定一个已验证的版本
-curl -LsSf https://astral.sh/uv/0.12.12/install.sh | sh
-export PATH="$HOME/.local/bin:$PATH"
-
-git clone https://github.com/miaotenone/AirConditionRemoteServer.git
-cd AirConditionRemoteServer
-uv sync --frozen --no-dev --python /usr/bin/python3
-```
-
-需要 Python 3.10+；Debian 12 自带 Python 3.11。**不要从 Windows 或其他机器复制 `.venv`**，
-须在目标机器、最终目录执行 `uv sync`。已有源码就进入原目录，不重复 clone。
-后续命令均在仓库根目录执行；`nano` 编辑后按 `Ctrl+O`、回车保存，`Ctrl+X` 退出。
-
-### 2. 准备飞书机器人
-
-在 [飞书开放平台](https://open.feishu.cn/app) 创建企业自建应用，按以下清单配置：
-
-- 启用**机器人**能力，记录 **App ID / App Secret**。
-- 添加权限：`im:message`、`im:message:send_as_bot`、`im:message.p2p_msg:readonly`。
-- 在「事件与回调」选择**长连接**，添加消息事件 `im.message.receive_v1` 和卡片回调 `card.action.trigger`。
-- 创建并发布版本，可用范围包含自己；权限改动后也要重新发布。
-
-不需要公网 IP、回调 URL 或内网穿透。控制台设置细节见 [飞书设置](docs/feishu-setup.md)。
-暂时不知道自己的 `open_id` 没关系，第 5 步可以从日志获取。
-若控制台提示「应用未建立长连接」，先完成第 3、4 步并在第 5 步前台启动服务，
-再返回控制台保存订阅并发布，然后继续获取 owner 和验收。
-
-### 3. 配置 MQTT，让 ESP32 能连接
-
-**已有可用 broker**：跳过下面的安装配置，记下它的地址、端口、服务端与设备各自的账号，
-并确认权限符合 [MQTT 契约](docs/interface-spec.md#4-mqtt-契约与固件仓库的唯一接口)。
-
-**全新本机 broker**：先运行 `hostname -I` 查看地址，将下面的 `LAN_IP` 改成主机的真实
-**局域网 IPv4**；不要使用 `127.0.0.1` 或 Tailscale 的 `100.x` 地址给普通 ESP32 连接。
-建议在路由器上为主机固定 DHCP 地址，避免重启后地址变化。
-
-```sh
-hostname -I
-LAN_IP=192.168.1.11  # 示例！替换成你自己的局域网地址
-
-# 交互设置两个不同密码，分别记下。-c 只可用于首次创建文件！
-sudo mosquitto_passwd -c /etc/mosquitto/ac.passwd ac-bot
-sudo mosquitto_passwd /etc/mosquitto/ac.passwd ac-device
-sudo chown root:mosquitto /etc/mosquitto/ac.passwd
-sudo chmod 0640 /etc/mosquitto/ac.passwd
-sudo install -o root -g mosquitto -m 0640 deploy/mosquitto-ac.acl.example /etc/mosquitto/ac.acl
-sed "s/192\.0\.2\.10/$LAN_IP/" deploy/mosquitto-ac.production.conf.example \
-  | sudo tee /etc/mosquitto/conf.d/ac.conf > /dev/null
-sudo systemctl enable mosquitto
-sudo systemctl restart mosquitto
-systemctl status mosquitto --no-pager
-```
-
-确认显示 `active (running)`；如启用主机防火墙，只放行受信设备网络到 TCP 1883。
-**不做公网端口转发**：1883 的账号与数据仍是明文，只在可信隔离网络使用，跨不可信网络用 VPN。
-已有 broker 的 listener、账号和 ACL 调整见 [部署指南](docs/deployment.md#4-mqtt开发与生产分开)，不要直接覆盖。
-
-在 ESP32 配置页填写：**MQTT 地址 = 上面的 LAN_IP，端口 = 1883，账号 = `ac-device`，
-密码 = 对应的设备密码，topic 前缀 = `ac`**。主机 `.env` 使用另一个账号 `ac-bot`。
-首次配网可连接设备热点 `AC-Gateway-Setup`（默认密码 `acgateway`），打开
-`http://192.168.4.1`，填写 WiFi 与 MQTT 后保存；已配置的设备只需核对参数，不必恢复出厂。
-接线、刷机和其他配网方式见固件仓库 `AirConditionRemoteCTL` 的 README。
-
-### 4. 填写服务配置
-
-```sh
-# 仅首次复制；已有 .env 则直接编辑，保留原值
-test -f .env || cp .env.example .env
-chmod 600 .env
-nano .env
-```
-
-通常只需要修改这些项，其余保留默认值：
-
-| 配置项 | 填什么 |
+| 想做什么 | 在机器人私聊中操作 |
 | --- | --- |
-| `FEISHU_APP_ID` | 飞书应用的 `cli_...` |
-| `FEISHU_APP_SECRET` | 同一应用的 App Secret |
-| `OWNER_OPEN_ID` | 自己在这个应用下的 `ou_...`；首次可保留 `OWNER_OPEN_ID=` 空值，**不要删掉这一行** |
-| `MQTT_HOST` | 第 3 步主机的局域网 IP；使用外部 broker 时填其地址 |
-| `MQTT_PORT` | `1883`，或已有 broker 的实际端口 |
-| `MQTT_USER` / `MQTT_PASS` | `ac-bot` / 为它设置的密码；已有 broker 填实际服务账号，**不是设备账号** |
-| `MQTT_PREFIX` | `ac`；与设备、broker ACL 保持一致 |
-| `DB_PATH` | 保留 `ac-bot.sqlite3`，保存预设、设置及历史，不要随意删除 |
+| 打开遥控器 | 发 `设置卡片` 把卡片移到会话底部。`状态` 查看开关、模式、设温、风速和上报时间，`帮助` 查指令。 |
+| 控制空调 | 点遥控卡，或发 `开机制冷26度`、`调低两度`、`风速最大`、`关机`。设温范围为 16–30℃。`制冷26度` 只改模式和设温。 |
+| 保存或预约一组设定 | 发 `预设`，在卡上新建、编辑或点名字套用。只有套用才执行；定时在今天稍后就预约一次，无定时或时间已到则立即执行。 |
+| 查看天气建议 | 发 `天气`。可在建议卡上点「立即执行」或「忽略」。室温已合适时跳过控制；执行时可能采用服务最近缓存或重新计算的建议。 |
+| 设置夜间控温 | 发 `夜间` 打开设置卡，保存时间段和目标室温。`开夜间`、`关夜间` 切换，`夜间状态` 查询。飞书手动操作后，闭环让位 30 分钟。 |
+| 查看房间温湿度 | 发 `当前` 查最近记录，或发 `今夜`、`一天`、`一周`、`全部`。`历史` 默认看当天，从服务主机本地零点起算。少于两个图点时，文字查询只返回摘要。 |
 
-`.env` 使用 UTF-8 无 BOM，不要提交或分享。配置从**工作目录**读取，进程环境变量优先。
-定时、夜间功能使用主机本地时间；用 `date` 核对时区是否符合自己的使用地点。
+### 在面板用完后交回飞书
 
-### 5. 启动，并在飞书里验收
+**网关 v1.8** 从首页的「控制」页长按 `OK` 返回，或退出工具中的「空调设置」，就会请求交还。进出页面均不发红外，最后的设定会保留。从单项编辑返回设置列表仍由本地控制。浏览轮播、诊断或配网无需接管。
 
-```sh
-# 离线检查：应输出卡片 JSON，不连接飞书或 MQTT
-.venv/bin/python -m app.main --print-card
+- **面板显示「远程 在线」**：Wi-Fi、MQTT 和服务心跳均已就绪，可以从飞书发送一条新指令。
+- **显示「本地 待交还」**：退出时有链路未就绪。已保存的请求可跨重启，三者恢复后自动交还。等待期间重新进入控制页会取消这次请求。普通「本地」状态会持续到退出控制页或在工具中恢复远程。
+- **卡片显示在线，操作却没生效**：先看网关面板。本地接管和待交还期间，网关丢弃收到的远程指令。MQTT 没有上报控制权字段，飞书服务看不到归属。卡片的「在线」、文字回执和状态都不能证明实机执行。
 
-# 前台启动，保持这个终端打开
-.venv/bin/python -m app.main
-```
+**较旧固件请按对应版本说明恢复远程控制**，部分版本需要在工具中手动确认。网关的交还流程与服务的失联关机恢复是两件事。[接口与恢复边界](docs/interface-spec.md#44-时间与恢复边界)
 
-1. 日志应出现 **`mqtt connected`** 和飞书 **`connected to wss://...`**。
-   只有 `service up` / `feishu long connection started` 不代表连接成功。
-2. 若 owner 留空，给机器人私聊发一句话，从 `ignoring event from non-owner 'ou_...'`
-   读取自己的 ID；此时**不会回复或开放控制**。按 `Ctrl+C` 停止，填回 `.env` 的
-   `OWNER_OPEN_ID`，再运行 `.venv/bin/python -m app.main`。
-3. 私聊发 **`设置卡片`**，应收到遥控卡片；发 **`状态`** 查询，核对设备在线及新鲜上报，
-   ESP32 的 `LINK` 页应显示 MQTT 和服务心跳正常。
-4. 确认现场安全后，手动发送 `开机制冷26度`，观察设备反馈与实机动作；卡片状态不是物理执行证明。
+## 首次安装
 
-**MQTT 断开时进程仍能运行并重连，但不能控制设备。** 不要只看进程或 systemd 的 active 状态。
-跑通后按下面的可选步骤常驻运行；不要让前台和后台同时运行。
+准备一台能访问飞书的 Linux 主机（例如 Debian 12 的树莓派或 WalnutPi）、Python 3.10+、[uv](https://docs.astral.sh/uv/getting-started/installation/) 和已刷好固件的网关。主机与网关须能访问同一个 MQTT broker；ESP32 使用 2.4 GHz Wi-Fi。已有服务或数据库请先核对原工作目录和 `DB_PATH`。[现有部署迁移](docs/deployment.md#6-从旧个人目录部署迁移)
 
-### 6. 可选：开机自启、关闭 SSH 后继续运行
+1. **安装服务并离线预览卡片。** 在主机上建立虚拟环境。Debian 可先用 `sudo apt-get install git python3 python3-venv` 安装系统依赖，安装 uv 后执行：
 
-<details>
-<summary>展开：以当前普通用户运行 systemd 服务（个人设备简易部署）</summary>
+   ```sh
+   git clone https://github.com/miaotenone/AirConditionRemoteServer.git
+   cd AirConditionRemoteServer
+   uv sync --frozen --no-dev --python /usr/bin/python3
+   .venv/bin/python -m app.main --print-card
+   ```
 
-先在前台按 `Ctrl+C` 停止，回到**仓库根目录**。以下只用于尚无 `ac-bot.service` 的新安装，
-自动填写当前账号和项目绝对路径，继续读取同一份 `.env` 与数据库；**安装后不要移动项目目录**。
-专用账号部署和既有服务迁移请使用 [部署指南](docs/deployment.md)，不要直接安装指向 `/opt/ac-bot` 的模板。
+   预览应输出 schema `2.0` 的卡片 JSON，无需凭据。Windows 预览可用 `uv sync --frozen` 和 `uv run --frozen python -m app.main --print-card`。
 
-```sh
-sudo tee /etc/systemd/system/ac-bot.service > /dev/null <<EOF
-[Unit]
-Description=Feishu AC remote bridge
-After=network-online.target mosquitto.service
-Wants=network-online.target
-Requires=mosquitto.service
-PartOf=mosquitto.service
+2. **建飞书机器人。** 按清单创建自建应用，开启机器人，准备 App ID、App Secret，配置长连接、消息事件和卡片回调并发布。若控制台要先建立连接，先完成下面两步再回来保存。[飞书配置与 owner 绑定](docs/feishu-setup.md)
 
-[Service]
-User=$(id -un)
-Group=$(id -gn)
-WorkingDirectory="$PWD"
-ExecStart="$PWD/.venv/bin/python" -m app.main
-Environment=PYTHONUNBUFFERED=1
-Restart=always
-RestartSec=5
-NoNewPrivileges=true
-PrivateTmp=true
-UMask=0077
+3. **连接网关和 broker。** 已有 broker 时，给服务和设备各配一个账号，按主题分配读写权限。新装 Mosquitto 可用仓库中的私网 listener 和 ACL 模板。网关从面板查看配网热点信息，在配网页填写 Wi-Fi 与 MQTT 地址、端口、设备账号及主题前缀。默认前缀 `ac` 必须与服务、ACL 一致。[MQTT 安装与配置](docs/deployment.md#4-mqtt开发与生产分开)
 
-[Install]
-WantedBy=multi-user.target mosquitto.service
-EOF
-sudo systemd-analyze verify /etc/systemd/system/ac-bot.service
-sudo systemctl daemon-reload
-sudo systemctl enable --now ac-bot
-systemctl status ac-bot --no-pager
-sudo journalctl -u ac-bot -n 30 --no-pager
-```
+4. **填写服务配置并启动一个前台实例。** 从仓库根目录执行 `test -f .env || cp .env.example .env`、`chmod 600 .env`，用编辑器按下表填写，再运行 `.venv/bin/python -m app.main`。`.env` 使用 UTF-8 无 BOM；进程环境优先于文件。预约和夜间窗口按主机本地时区计算。
 
-修改 `.env` 后执行 `sudo systemctl restart ac-bot`；实时看日志用
-`sudo journalctl -u ac-bot -f`，停止用 `sudo systemctl stop ac-bot`。
-采用外部 broker 时，创建 unit 前将 `After=` 改为 `After=network-online.target`，
-删除 `Requires=` / `PartOf=` 两行，并将 `WantedBy=` 改为 `WantedBy=multi-user.target`。
+   | 配置项 | 填写内容 |
+   | --- | --- |
+   | `FEISHU_APP_ID`、`FEISHU_APP_SECRET` | 同一飞书应用的 `<APP_ID>`、`<APP_SECRET>` |
+   | `OWNER_OPEN_ID` | 本人在该应用下的 `<OWNER_OPEN_ID>`。首次可保留 `OWNER_OPEN_ID=` 用本人私聊识别。 |
+   | `MQTT_HOST`、`MQTT_PORT` | `<BROKER_LAN_IP>` 和监听端口（通常为 `1883`）。仅监听 LAN 时，本地服务也填 LAN 地址。 |
+   | `MQTT_USER`、`MQTT_PASS`、`MQTT_PREFIX` | 服务自己的 `<SERVICE_MQTT_USER>`、`<SERVICE_MQTT_PASSWORD>` 及共用前缀 |
+   | `DB_PATH` | 默认 `ac-bot.sqlite3`，相对工作目录。保留此库可保留预设、预约、设置和历史。 |
 
-</details>
+5. **确认两条连接和首张卡。** 在本机日志分别确认 `mqtt connected` 和 SDK 的 WebSocket 连接成功提示。`service up` 只说明进程已启动。owner 留空时，先私聊发一句话，从本机 `ignoring event from non-owner` 记录中核对本人的 ID，按 `Ctrl+C` 停止，填好 owner 后重启。再私聊发 `设置卡片`、`状态`，核对设备上报时间，并在面板查看服务心跳和控制权。
 
-### 常见问题
+前台联通后，常驻运行可选[沿用当前目录的 systemd 安装](docs/deployment.md#沿用前台验证过的目录)，或[专用账号与数据库目录](docs/deployment.md)。先停前台实例；更改 `.env` 或服务环境文件后重启对应实例。
 
-| 现象 | 先检查 |
+## 常见问题
+
+| 现象 | 先查哪里 |
 | --- | --- |
-| `uv: command not found` / Python 无法执行 | 重新设置第 1 步 PATH；不要使用从其他系统复制的 `.venv` |
-| MQTT 连接失败 | broker 是否运行；LAN IP/端口、账号密码是否正确；防火墙是否允许；查 `sudo journalctl -u mosquitto -n 30 --no-pager` |
-| 机器人不回复 | owner 是否为空或填错应用的 ID；飞书权限、事件、可用范围及发布是否完成 |
-| 有卡片但按钮无响应 | 是否订阅 `card.action.trigger`，修改后是否重新发布 |
-| 飞书正常、ESP32 离线 | 设备地址不能填 `127.0.0.1`；核对 `ac-device` 密码、前缀、2.4GHz WiFi 与 LINK 页 |
-| `Address already in use` / 多个实例互相干扰 | 不要另开 Mosquitto 或第二个 bot；先查已有 systemd 服务 |
+| 收不到机器人回复 | 确认应用已发布、本人在可用范围，长连接收到 `im.message.receive_v1`，`OWNER_OPEN_ID` 属于该应用。只有 `设置卡片` 有效时，检查 `TEXT_CONTROL_ENABLED`。[飞书配置](docs/feishu-setup.md) |
+| 收到卡片，点按钮没反应 | 检查已订阅并发布 `card.action.trigger`。有点击回调时，再分辨 owner 校验、卡片更新失败和设备未确认。[飞书联调](docs/feishu-bringup.md) |
+| 服务运行，设备离线或持续「待交还」 | 看面板 Wi-Fi、MQTT、心跳三项。核对 broker 的 LAN 监听、防火墙、两套凭据和前缀，特别是服务写 `hb`、设备读 `hb` 的 ACL。[MQTT 联调](docs/mqtt-bringup.md) |
+| 卡片显示「未确认」或实际空调没变 | 先对照面板控制权和最新上报，再查发布失败、红外码组及发射方向。网关缓存的是自己发过的设定，原装遥控器的操作不会自动同步。 |
+| 重启后预设或历史不见了 | 核对进程工作目录、实际 `DB_PATH` 和数据库目录写权限；保留原库及一致备份。[迁移步骤](docs/deployment.md#6-从旧个人目录部署迁移) |
 
-排障日志可能包含个人 ID、连接 URL 和密钥，分享前必须脱敏。
-
-### 仅本机预览 / Windows 开发
-
-安装 Python 3.10+ 和 [uv](https://docs.astral.sh/uv/)，在项目目录执行
-`uv sync --frozen`、`uv run --frozen python -m app.main --print-card` 即可离线预览。
-Windows PowerShell 用 `Copy-Item .env.example .env` 创建首次配置，真实启动用
-`uv run --frozen python -m app.main`，仍需配置飞书及可达的 MQTT broker。
-`deploy/mosquitto-ac.conf` **只监听本机、允许匿名，仅供隔离开发，不可用于 ESP32 局域网接入**。
-
-## 使用方式
-
-向机器人发 `设置卡片` 打开遥控卡片；发 `开机`、`制冷26度`、`调低两度` 控制；
-发 `状态`、`帮助` 查询。`预设`、`天气`、`夜间`、`历史` 打开对应入口。
-`当前 / 今夜 / 一天 / 一周 / 全部` 查询环境历史；“一天”从本地当天 00:00 起算，
-不是滚动 24 小时；少于两个样点不画曲线。历史窗口与保护策略保持既有行为。
-
-**安全边界**：状态是网关影子状态，不是空调物理执行证明。设备有失联关机保护，
-自动恢复为尽力而为，不能保证成功或最新用户操作优先；详见
-[协议与时间边界](docs/interface-spec.md#44-时间与恢复边界)。不要用于人身或设备安全关键控制。
-
-## 开发与文档
-
-```sh
-uv sync --frozen --extra dev
-uv run --frozen --extra dev ruff check .
-uv run --frozen --extra dev ruff format --check .
-uv run --frozen --extra dev python -m pytest
-```
-
-- [开发指南](docs/development.md)：目录职责、离线测试、锁文件和构建检查
-- [部署指南](docs/deployment.md)：systemd、配置路径、MQTT 安全与旧数据迁移
-- [贡献指南](CONTRIBUTING.md) · [安全说明](SECURITY.md) · [变更日志](CHANGELOG.md)
-- [接口规格](docs/interface-spec.md) · [飞书设置](docs/feishu-setup.md)
-- [MQTT 联调](docs/mqtt-bringup.md) · [飞书联调](docs/feishu-bringup.md)
-- [历史验收与复盘](docs/history/README.md)：保留原文，不作为当前安装命令
-
-生产依赖以 `uv.lock` 为准，固定 `lark-oapi==1.7.4`、`pycryptodome==3.24.1`；
-请勿为解决下载问题直接升级。使用 `uv sync --frozen`，不要把裸 `uv sync` 当部署步骤。
-项目版本 `0.1.0`，许可证见 [LICENSE](LICENSE)。
+开发、测试和打包见[开发指南](docs/development.md)。协议字段和默认值见[接口规格](docs/interface-spec.md)。另见[历史验收与复盘](docs/history/README.md)、[变更记录](CHANGELOG.md)、[贡献指南](CONTRIBUTING.md)、[安全说明](SECURITY.md)和[许可证](LICENSE)。
